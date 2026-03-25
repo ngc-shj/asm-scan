@@ -1,0 +1,14 @@
+targets:
+  - domain: example.com
+    asn: AS12345           # optional
+    notes: "Primary domain"
+  - domain: subsidiary.co.jp
+    notes: "Subsidiary A"
+
+exclude:
+  ips:
+    - 192.168.0.0/24
+  domains:
+    - internal.example.com
+
+mode: passive              # passive | active (can be overridden by --mode flag)

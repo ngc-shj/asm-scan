@@ -1,0 +1,14 @@
+# Environment variables (contains API keys)
+.env
+
+# Asset database (generated at runtime)
+db/assets.sqlite
+db/assets.sqlite-journal
+db/assets.sqlite-wal
+db/assets.sqlite-shm
+
+# Scan reports (generated at runtime)
+reports/
+
+# Temp files
+/tmp/asm_*
