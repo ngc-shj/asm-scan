@@ -105,7 +105,7 @@ Before launching sub-agents, the orchestrator MUST:
 ```bash
 # Check each tool availability (including uuidgen for scan ID generation)
 MISSING_TOOLS=()
-for tool in subfinder dnsx httpx nuclei rdap whois uuidgen sqlite3 jq curl; do
+for tool in subfinder dnsx httpx nuclei rdap whois uuidgen sqlite3 jq curl dig; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     MISSING_TOOLS+=("$tool")
     echo "WARNING: $tool not installed — related steps will be skipped"
@@ -258,6 +258,93 @@ Return a JSON object:
 ```
 
 If a tool is not installed, skip that step and note it in warnings.
+
+6. **Email security checks** (if dig is installed):
+
+   a. **SPF record**:
+   ```bash
+   SPF_RECORDS=$(dig TXT "${TARGET}" +short 2>/dev/null | tr -d '"' | grep '^v=spf1')
+   SPF_COUNT=$(printf '%s\n' "$SPF_RECORDS" | grep -c '^v=spf1' || true)
+   ```
+   Evaluate:
+   - SPF_COUNT == 0 → Critical risk (email spoofing possible)
+   - SPF_COUNT > 1 → Major risk (RFC 7208 violation)
+   - Contains `+all` or `?all` → Major risk (permissive)
+   - Contains `~all` → Minor risk (soft fail)
+   - Contains `-all` → Good
+
+   b. **DMARC record**:
+   ```bash
+   DMARC_RECORD=$(dig TXT "_dmarc.${TARGET}" +short 2>/dev/null | tr -d '"' | grep '^v=DMARC1')
+   ```
+   Evaluate:
+   - Missing → Major risk
+   - `p=none` → Minor risk (monitoring only)
+   - `p=quarantine` or `p=reject` → Good
+   - Missing `rua` tag → Minor (no reporting)
+
+   c. **DKIM selectors** (best-effort):
+   ```bash
+   for selector in default google selector1 selector2 s1 s2 k1 mail dkim; do
+     RESULT=$(dig TXT "${selector}._domainkey.${TARGET}" +short 2>/dev/null | tr -d '"')
+     if [ -n "$RESULT" ] && echo "$RESULT" | grep -q "^v=DKIM1"; then
+       SAFE_RESULT=$(sql_escape "$RESULT")
+       # Record selector name and key in assets
+     fi
+   done
+   ```
+
+7. **DNS security checks** (if dig is installed):
+
+   a. **DNSSEC validation**:
+   ```bash
+   DNSSEC_RESPONSE=$(dig A "${TARGET}" +dnssec 2>/dev/null)
+   AD_FLAG=$(echo "$DNSSEC_RESPONSE" | grep -c "flags:.*ad" || true)
+   DNSKEY=$(dig DNSKEY "${TARGET}" +short 2>/dev/null)
+   DS=$(dig DS "${TARGET}" +short 2>/dev/null)
+   ```
+   Evaluate:
+   - No DNSKEY, no DS → DNSSEC not enabled (Informational)
+   - DNSKEY present, no DS → Broken chain (Major risk)
+   - AD flag present → DNSSEC validating (Good)
+   - DNSKEY + DS, no AD → Informational (resolver may not validate)
+
+   b. **Dangling CNAME detection** (after dnsx step 4):
+   ```bash
+   jq -r 'select(.cname != null) | .cname[]' "/tmp/asm_${SCAN_ID}_dns.json" 2>/dev/null | while read -r cname; do
+     if ! validate_domain "$cname"; then
+       echo "WARNING: Skipping invalid CNAME: $cname" >&2
+       continue
+     fi
+     RESOLVE_A=$(dig A "$cname" +short 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+     RESOLVE_AAAA=$(dig AAAA "$cname" +short 2>/dev/null | grep -E '^[0-9a-fA-F:]+$' | head -1)
+     if [ -z "$RESOLVE_A" ] && [ -z "$RESOLVE_AAAA" ]; then
+       echo "DANGLING: $cname (no A/AAAA — potential subdomain takeover)"
+     fi
+   done
+   ```
+   Flag known vulnerable patterns: `*.github.io`, `*.herokuapp.com`,
+   `*.s3.amazonaws.com`, `*.azurewebsites.net`, `*.cloudfront.net`
+
+## Output Format (updated)
+
+Include email_security and dns_security assets in the output:
+```json
+{
+  "assets": [
+    {"target": "{target}", "type": "subdomain", "value": "...", "metadata": "..."},
+    {"target": "{target}", "type": "email_security", "value": "SPF", "metadata": "{\"record\": \"v=spf1 ... -all\", \"evaluation\": \"good\", \"mechanism\": \"-all\"}"},
+    {"target": "{target}", "type": "email_security", "value": "DMARC", "metadata": "{\"record\": \"v=DMARC1; p=reject; rua=...\", \"evaluation\": \"good\", \"policy\": \"reject\"}"},
+    {"target": "{target}", "type": "email_security", "value": "DKIM:selector1", "metadata": "{\"selector\": \"selector1\", \"key_type\": \"rsa\", \"evaluation\": \"found\"}"},
+    {"target": "{target}", "type": "dns_security", "value": "DNSSEC", "metadata": "{\"dnskey\": true, \"ds\": true, \"ad_flag\": true, \"evaluation\": \"good\"}"},
+    {"target": "{target}", "type": "dns_security", "value": "DANGLING:sub.example.com", "metadata": "{\"cname\": \"old.herokuapp.com\", \"evaluation\": \"critical\", \"service\": \"heroku\"}"}
+  ],
+  "warnings": []
+}
+```
+
+All metadata values must be sanitized with `sql_escape()` before DB insertion.
+All DNS record values in reports must use backtick code formatting.
 ```
 
 ### Sub-agent 2: IP / ASN
@@ -564,8 +651,18 @@ Write a Markdown report to `$REPORT_DIR/report.md` with the following structure:
 | Subdomains | N |
 | Public IP addresses | N |
 | Public services | N |
+| Email/DNS security checks | N |
 | Newly detected (diff) | N |
 | Gone (diff) | N |
+
+## Email & DNS Security
+| Check | Status | Details |
+|-------|--------|---------|
+| SPF | `good` / `critical` / `major` / `minor` | `v=spf1 ... -all` |
+| DMARC | `good` / `major` / `minor` | `v=DMARC1; p=reject; rua=...` |
+| DKIM | `found` / `not_found` | Selectors: `selector1`, `google` |
+| DNSSEC | `good` / `major` / `informational` | DNSKEY + DS + AD flag |
+| Dangling CNAME | `none` / `critical` | Takeover candidates |
 
 ## Newly Detected Assets (Diff)
 | Type | Value | Details |
@@ -577,6 +674,9 @@ Write a Markdown report to `$REPORT_DIR/report.md` with the following structure:
 - Dangerous open ports (e.g. 21, 23, 445, 3389)
 - nuclei findings (active mode only)
 - Subdomain takeover candidates (CNAME pointing to unclaimed resources)
+- Missing or misconfigured SPF/DMARC records
+- DNSSEC not enabled or broken chain
+- Dangling CNAMEs pointing to decommissioned services
 
 ## Gone Assets (Diff)
 | Type | Value | Last Seen |
