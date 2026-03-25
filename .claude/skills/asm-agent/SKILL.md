@@ -265,6 +265,7 @@ If a tool is not installed, skip that step and note it in warnings.
    ```bash
    SPF_RECORDS=$(dig TXT "${TARGET}" +short 2>/dev/null | tr -d '"' | grep '^v=spf1')
    SPF_COUNT=$(printf '%s\n' "$SPF_RECORDS" | grep -c '^v=spf1' || true)
+   SAFE_SPF=$(sql_escape "$SPF_RECORDS")
    ```
    Evaluate:
    - SPF_COUNT == 0 → Critical risk (email spoofing possible)
@@ -276,6 +277,7 @@ If a tool is not installed, skip that step and note it in warnings.
    b. **DMARC record**:
    ```bash
    DMARC_RECORD=$(dig TXT "_dmarc.${TARGET}" +short 2>/dev/null | tr -d '"' | grep '^v=DMARC1')
+   SAFE_DMARC=$(sql_escape "$DMARC_RECORD")
    ```
    Evaluate:
    - Missing → Major risk
@@ -289,7 +291,9 @@ If a tool is not installed, skip that step and note it in warnings.
      RESULT=$(dig TXT "${selector}._domainkey.${TARGET}" +short 2>/dev/null | tr -d '"')
      if [ -n "$RESULT" ] && echo "$RESULT" | grep -q "^v=DKIM1"; then
        SAFE_RESULT=$(sql_escape "$RESULT")
-       # Record selector name and key in assets
+       SAFE_SELECTOR=$(sql_escape "$selector")
+       # Build metadata JSON with escaped values
+       DKIM_META="{\"selector\": \"${SAFE_SELECTOR}\", \"record\": \"${SAFE_RESULT}\", \"evaluation\": \"found\"}"
      fi
    done
    ```
@@ -312,19 +316,22 @@ If a tool is not installed, skip that step and note it in warnings.
    b. **Dangling CNAME detection** (after dnsx step 4):
    ```bash
    jq -r 'select(.cname != null) | .cname[]' "/tmp/asm_${SCAN_ID}_dns.json" 2>/dev/null | while read -r cname; do
+     # Strip trailing dot from FQDN (dig returns e.g. "old.herokuapp.com.")
+     cname="${cname%.}"
      if ! validate_domain "$cname"; then
        echo "WARNING: Skipping invalid CNAME: $cname" >&2
        continue
      fi
-     RESOLVE_A=$(dig A "$cname" +short 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
-     RESOLVE_AAAA=$(dig AAAA "$cname" +short 2>/dev/null | grep -E '^[0-9a-fA-F:]+$' | head -1)
+     RESOLVE_A=$(dig "$cname" A +short 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+     RESOLVE_AAAA=$(dig "$cname" AAAA +short 2>/dev/null | grep -E '^[0-9a-fA-F:]+$' | head -1)
      if [ -z "$RESOLVE_A" ] && [ -z "$RESOLVE_AAAA" ]; then
        echo "DANGLING: $cname (no A/AAAA — potential subdomain takeover)"
      fi
    done
    ```
    Flag known vulnerable patterns: `*.github.io`, `*.herokuapp.com`,
-   `*.s3.amazonaws.com`, `*.azurewebsites.net`, `*.cloudfront.net`
+   `*.s3.amazonaws.com`, `*.azurewebsites.net`, `*.cloudfront.net`,
+   `*.pantheon.io`, `*.ghost.io`
 
 ## Output Format (updated)
 

@@ -61,7 +61,12 @@ eval_dmarc() {
   fi
 
   local policy
-  policy=$(echo "$dmarc_record" | sed -n 's/.*p=\([^; ]*\).*/\1/p' | head -1)
+  # Match p= preceded by ; or start, avoiding sp= false match
+  policy=$(echo "$dmarc_record" | sed -n 's/.*[; ]p=\([^;[:space:]]*\).*/\1/p' | head -1)
+  # Fallback: p= right after v=DMARC1;
+  if [ -z "$policy" ]; then
+    policy=$(echo "$dmarc_record" | sed -n 's/^v=DMARC1;[[:space:]]*p=\([^;[:space:]]*\).*/\1/p' | head -1)
+  fi
   local has_rua
   has_rua=$(echo "$dmarc_record" | grep -c 'rua=' || true)
 
@@ -95,6 +100,8 @@ assert_eq "p=quarantine → good" "good_no_reporting" "$(eval_dmarc "v=DMARC1; p
 assert_eq "p=reject → good" "good_no_reporting" "$(eval_dmarc "v=DMARC1; p=reject")"
 assert_eq "p=reject + rua → good with reporting" "good_with_reporting" "$(eval_dmarc "v=DMARC1; p=reject; rua=mailto:dmarc@example.com")"
 assert_eq "Not DMARC → major" "major_missing" "$(eval_dmarc "some random txt record")"
+assert_eq "sp= before p= not confused" "good_no_reporting" "$(eval_dmarc "v=DMARC1; sp=quarantine; p=reject")"
+assert_eq "p=none with sp=reject" "minor_no_reporting" "$(eval_dmarc "v=DMARC1; p=none; sp=reject")"
 
 # --- DKIM evaluation (SKILL.md Sub-agent 1, step 6c) ---
 eval_dkim() {
@@ -180,7 +187,7 @@ eval_dangling_cname() {
 
   if [ -z "$resolve_a" ] && [ -z "$resolve_aaaa" ]; then
     # Check known vulnerable patterns
-    if echo "$cname" | grep -qE '\.(github\.io|herokuapp\.com|s3\.amazonaws\.com|azurewebsites\.net|cloudfront\.net)$'; then
+    if echo "$cname" | grep -qE '\.(github\.io|herokuapp\.com|s3\.amazonaws\.com|azurewebsites\.net|cloudfront\.net|pantheon\.io|ghost\.io)$'; then
       echo "dangling_vulnerable"
     else
       echo "dangling"
@@ -199,6 +206,10 @@ assert_eq "Invalid domain → skipped" "skipped_invalid" "$(eval_dangling_cname 
 assert_eq "GitHub Pages pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "old-site.github.io")"
 assert_eq "Heroku pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "myapp.herokuapp.com")"
 assert_eq "S3 pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "bucket.s3.amazonaws.com")"
+assert_eq "Azure pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "myapp.azurewebsites.net")"
+assert_eq "CloudFront pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "abc123.cloudfront.net")"
+assert_eq "Pantheon pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "mysite.pantheon.io")"
+assert_eq "Ghost pattern → vulnerable" "dangling_vulnerable" "$(eval_dangling_cname "myblog.ghost.io")"
 
 # Unset mock
 unset -f dig
