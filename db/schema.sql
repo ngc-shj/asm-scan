@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS scans (
 CREATE TABLE IF NOT EXISTS assets (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   target      TEXT NOT NULL,           -- parent domain or scope name
-  type        TEXT NOT NULL,           -- subdomain | ip | service | cert
+  type        TEXT NOT NULL,           -- subdomain | ip | service | cert | email_security | dns_security
   value       TEXT NOT NULL,           -- actual value (e.g. api.example.com)
   metadata    TEXT,                    -- JSON string (additional info)
   status      TEXT DEFAULT 'active',   -- active | gone

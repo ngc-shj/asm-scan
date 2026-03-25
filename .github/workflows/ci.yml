@@ -39,3 +39,6 @@ jobs:
 
       - name: Run preflight tests
         run: bash tests/test_preflight.sh
+
+      - name: Run email/DNS security tests
+        run: bash tests/test_email_dns.sh

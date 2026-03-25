@@ -122,7 +122,7 @@ The `/asm-scan` command invokes an orchestrator that launches three sub-agents i
 
 | Agent | Data Sources | Passive | Active |
 |-------|-------------|---------|--------|
-| DNS/Subdomain | crt.sh, subfinder, dnsx | Yes | Yes |
+| DNS/Subdomain | crt.sh, subfinder, dnsx, SPF/DKIM/DMARC, DNSSEC | Yes | Yes |
 | IP/ASN | RDAP (whois fallback), BGP API, Shodan | Yes | Yes |
 | Exposure/Port | Censys, httpx, nuclei | Censys only | All |
 
@@ -141,6 +141,7 @@ Results are aggregated, deduplicated, compared against previous scans for diff d
 # Run all tests
 bash tests/test_diff_logic.sh
 bash tests/test_preflight.sh
+bash tests/test_email_dns.sh
 ```
 
 ## License
