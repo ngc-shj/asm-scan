@@ -73,7 +73,7 @@ echo ""
 echo "--- Security scanning tools ---"
 
 # --- ProjectDiscovery tools ---
-PD_TOOLS=(subfinder dnsx httpx nuclei)
+PD_TOOLS=(subfinder dnsx httpx nuclei rdap)
 MISSING_PD=()
 
 for tool in "${PD_TOOLS[@]}"; do
@@ -107,6 +107,7 @@ if [ ${#MISSING_PD[@]} -gt 0 ]; then
           dnsx)      go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest ;;
           httpx)     go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest ;;
           nuclei)    go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest ;;
+          rdap)      go install -v github.com/openrdap/rdap/cmd/rdap@latest ;;
         esac || skip "$tool (install failed)"
       done
     fi
@@ -183,7 +184,7 @@ echo ""
 echo "=== Final check ==="
 echo ""
 ALL_OK=true
-for tool in sqlite3 jq curl whois uuidgen subfinder dnsx httpx nuclei; do
+for tool in sqlite3 jq curl whois uuidgen subfinder dnsx httpx nuclei rdap; do
   if command -v "$tool" >/dev/null 2>&1; then
     ok "$tool"
   else

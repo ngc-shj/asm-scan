@@ -105,7 +105,7 @@ Before launching sub-agents, the orchestrator MUST:
 ```bash
 # Check each tool availability (including uuidgen for scan ID generation)
 MISSING_TOOLS=()
-for tool in subfinder dnsx httpx nuclei whois uuidgen sqlite3 jq curl; do
+for tool in subfinder dnsx httpx nuclei rdap whois uuidgen sqlite3 jq curl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     MISSING_TOOLS+=("$tool")
     echo "WARNING: $tool not installed — related steps will be skipped"
@@ -298,11 +298,42 @@ validate_ip() {
 
 ## Steps
 
-1. **whois lookup** (passive — always run):
+1. **RDAP lookup** (passive — always run, preferred over whois):
+
+   Use the `rdap` CLI (OpenRDAP) which automatically handles IANA bootstrap,
+   registry → registrar chain, and outputs structured JSON.
+
    ```bash
-   whois "${TARGET}"
+   # rdap CLI handles bootstrap and registry/registrar chain automatically
+   RDAP_JSON=$(rdap --json "${TARGET}" 2>/dev/null)
+
+   if [ -n "$RDAP_JSON" ]; then
+     # Parse structured fields
+     echo "$RDAP_JSON" | jq '{
+       name: .ldhName,
+       status: .status,
+       registrar: (.entities[]? | select(.roles[]? == "registrar") | .vcardArray[1][]? | select(.[0] == "fn") | .[3] // null),
+       registrant: (.entities[]? | select(.roles[]? == "registrant") | .vcardArray[1][]? | select(.[0] == "fn") | .[3] // null),
+       nameservers: [.nameservers[]?.ldhName],
+       events: [.events[]? | {action: .eventAction, date: .eventDate}]
+     }' 2>/dev/null
+
+     # Also query IP RDAP for network/ASN info
+     IP=$(dig +short "${TARGET}" | head -1)
+     if validate_ip "$IP"; then
+       RDAP_IP=$(rdap --json "$IP" 2>/dev/null)
+       echo "$RDAP_IP" | jq '{
+         network_name: .name,
+         network_handle: .handle,
+         cidr: [.cidr0_cidrs[]? | "\(.v4prefix // .v6prefix)/\(.length)"],
+         country: .country
+       }' 2>/dev/null
+     fi
+   else
+     # Fallback to whois if rdap CLI fails or is not installed
+     whois "${TARGET}"
+   fi
    ```
-   Parse: registrant org, creation date, name servers.
 
 2. **BGP/ASN info** (passive — always run):
    ```bash

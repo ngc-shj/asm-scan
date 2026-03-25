@@ -29,14 +29,17 @@ go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
 # Vulnerability scanning (active mode)
 go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
 
+# RDAP client (domain/IP registration lookup, replaces whois)
+go install -v github.com/openrdap/rdap/cmd/rdap@latest
+
 # Standard tools (usually pre-installed)
-# whois, curl, jq, sqlite3, uuidgen
+# whois (fallback for RDAP), curl, jq, sqlite3, uuidgen
 ```
 
 On macOS, some tools are also available via Homebrew:
 
 ```bash
-brew install subfinder dnsx httpx nuclei jq
+brew install subfinder dnsx httpx nuclei rdap jq
 ```
 
 ### Environment Variables
@@ -120,7 +123,7 @@ The `/asm-scan` command invokes an orchestrator that launches three sub-agents i
 | Agent | Data Sources | Passive | Active |
 |-------|-------------|---------|--------|
 | DNS/Subdomain | crt.sh, subfinder, dnsx | Yes | Yes |
-| IP/ASN | whois, BGP API, Shodan | Yes | Yes |
+| IP/ASN | RDAP (whois fallback), BGP API, Shodan | Yes | Yes |
 | Exposure/Port | Censys, httpx, nuclei | Censys only | All |
 
 Results are aggregated, deduplicated, compared against previous scans for diff detection, and written to both the SQLite database and report files.
