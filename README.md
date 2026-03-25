@@ -2,6 +2,14 @@
 
 A Claude Code custom command for Attack Surface Management (ASM) scanning. Enumerates subdomains, IPs, ASNs, and exposed services for target domains using parallel sub-agents.
 
+## Quick Start
+
+```bash
+bash install.sh
+```
+
+This checks and installs dependencies, sets up `.env`, and initializes the database.
+
 ## Prerequisites
 
 ### Required Tools
