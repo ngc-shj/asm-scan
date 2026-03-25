@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate schema SQL
+        run: sqlite3 :memory: < db/schema.sql
+
+      - name: Validate schema idempotency
+        run: |
+          sqlite3 /tmp/test.db < db/schema.sql
+          sqlite3 /tmp/test.db < db/schema.sql
+
+      - name: Validate scope YAML
+        run: |
+          pip install pyyaml
+          python3 -c "import yaml; yaml.safe_load(open('.claude/skills/asm-agent/scope.example.yaml'))"
+
+      - name: Check required files exist
+        run: |
+          test -f .claude/commands/asm-scan.md
+          test -f .claude/skills/asm-agent/SKILL.md
+          test -f .claude/skills/asm-agent/scope.example.yaml
+          test -f .env.example
+          test -f db/schema.sql
+          test -f README.md
+
+      - name: Run diff logic tests
+        run: bash tests/test_diff_logic.sh
+
+      - name: Run preflight tests
+        run: bash tests/test_preflight.sh

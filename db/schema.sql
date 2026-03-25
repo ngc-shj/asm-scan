@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS assets (
   first_seen  TEXT NOT NULL,
   last_seen   TEXT NOT NULL,
   scan_id     TEXT NOT NULL,
-  FOREIGN KEY (scan_id) REFERENCES scans(id)
+  FOREIGN KEY (scan_id) REFERENCES scans(id),
+  UNIQUE(target, type, value, scan_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_assets_target ON assets(target);

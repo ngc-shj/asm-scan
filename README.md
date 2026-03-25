@@ -117,6 +117,21 @@ The `/asm-scan` command invokes an orchestrator that launches three sub-agents i
 
 Results are aggregated, deduplicated, compared against previous scans for diff detection, and written to both the SQLite database and report files.
 
+## Security Considerations
+
+- **`db/assets.sqlite`** contains discovered subdomains, IPs, open ports, and TLS certificate details. Set file permissions to `chmod 600 db/assets.sqlite` to restrict access.
+- **`reports/`** directory contains full scan results. Store reports in access-controlled storage and avoid sharing them over insecure channels.
+- **`.env`** contains API keys. Never commit this file (it is in `.gitignore`).
+- **Active mode** makes direct connections to target hosts. Ensure you have authorization before using `--mode active`.
+
+## Testing
+
+```bash
+# Run all tests
+bash tests/test_diff_logic.sh
+bash tests/test_preflight.sh
+```
+
 ## License
 
 MIT

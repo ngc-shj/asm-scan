@@ -21,8 +21,78 @@ Extract from `$ARGUMENTS`:
 - **target**: Domain name (e.g. `example.com`) or `--scope <path>` for YAML file
 - **mode**: `--mode passive` (default) or `--mode active`
 
-If `--scope` is specified, read the YAML file and extract `targets`, `exclude`, and `mode`.
-Command-line `--mode` overrides the YAML `mode` value.
+### Input Validation (MANDATORY)
+
+Before any processing, validate all inputs to prevent injection attacks:
+
+```bash
+# Domain name validation — reject anything that is not a valid hostname
+validate_domain() {
+  local domain="$1"
+  if [[ ! "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$ ]]; then
+    echo "ERROR: Invalid domain name: $domain" >&2
+    return 1
+  fi
+}
+
+# Scope file path validation — must be within repo and have .yaml/.yml extension
+validate_scope_path() {
+  local path="$1"
+  local resolved
+  resolved=$(realpath "$path" 2>/dev/null || python3 -c "import os; print(os.path.realpath('$path'))" 2>/dev/null)
+  if [ -z "$resolved" ]; then
+    echo "ERROR: Cannot resolve path: $path" >&2
+    return 1
+  fi
+  local repo_root
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  if [[ "$resolved" != "$repo_root"/* ]]; then
+    echo "ERROR: Scope file must be within repository: $path" >&2
+    return 1
+  fi
+  if [[ ! "$path" =~ \.(yaml|yml)$ ]]; then
+    echo "ERROR: Scope file must have .yaml or .yml extension: $path" >&2
+    return 1
+  fi
+}
+
+# SQL value escaping — escape single quotes for sqlite3 CLI
+sql_escape() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+```
+
+Validate every target domain from command line or YAML scope file. Reject and abort if validation fails.
+
+If `--scope` is specified:
+1. Validate the scope file path
+2. Read the YAML file and extract `targets`, `exclude`, and `mode`
+3. Validate each domain in `targets`
+4. Command-line `--mode` overrides the YAML `mode` value
+
+### Mode Validation
+
+Validate the `--mode` flag strictly:
+
+```bash
+validate_mode() {
+  local mode="$1"
+  if [[ "$mode" != "passive" && "$mode" != "active" ]]; then
+    echo "ERROR: Invalid mode: $mode (must be 'passive' or 'active')" >&2
+    return 1
+  fi
+}
+```
+
+### Multi-target Handling
+
+When `--scope` provides multiple targets, the orchestrator iterates over each target domain:
+- One separate `SCAN_ID` (UUID) per target domain — each gets its own `scans` record
+- Sub-agents are launched per target
+- Reports are generated per target under the scope directory (e.g. `reports/{date}_scope_{name}/`)
+- `assets.json` is exported per target (filtered by each target's `SCAN_ID`)
+- A combined summary table is shown at the end, aggregating counts from all targets
+- Slack notification is sent once after all targets complete, with aggregated totals
 
 ---
 
@@ -33,10 +103,19 @@ Before launching sub-agents, the orchestrator MUST:
 ### 1. Check required tools
 
 ```bash
-# Check each tool availability
-for tool in subfinder dnsx httpx nuclei whois; do
-  command -v "$tool" >/dev/null 2>&1 || echo "MISSING: $tool"
+# Check each tool availability (including uuidgen for scan ID generation)
+MISSING_TOOLS=()
+for tool in subfinder dnsx httpx nuclei whois uuidgen sqlite3 jq curl; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    MISSING_TOOLS+=("$tool")
+    echo "WARNING: $tool not installed — related steps will be skipped"
+  fi
 done
+
+# uuidgen is critical — provide fallback
+if [[ " ${MISSING_TOOLS[*]} " == *" uuidgen "* ]]; then
+  echo "INFO: uuidgen not found, using python3 fallback for UUID generation"
+fi
 ```
 
 Log missing tools. Sub-agents that depend on missing tools will skip those steps and note it in their output.
@@ -56,7 +135,9 @@ Missing API keys are non-fatal — the corresponding data source is skipped.
 ### 3. Initialize Asset DB
 
 ```bash
+mkdir -p db
 sqlite3 db/assets.sqlite < db/schema.sql
+chmod 600 db/assets.sqlite
 ```
 
 ### 4. Generate Scan ID
@@ -64,22 +145,44 @@ sqlite3 db/assets.sqlite < db/schema.sql
 Generate a UUIDv4 for this scan run:
 
 ```bash
-SCAN_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+if command -v uuidgen >/dev/null 2>&1; then
+  SCAN_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+else
+  SCAN_ID=$(python3 -c "import uuid; print(uuid.uuid4())")
+fi
 ```
 
-Insert a scan record:
+Insert a scan record (with SQL escaping):
 
 ```bash
-sqlite3 db/assets.sqlite "INSERT INTO scans (id, target, mode, started_at, status) VALUES ('$SCAN_ID', '$TARGET', '$MODE', datetime('now'), 'running');"
+SAFE_TARGET=$(sql_escape "$TARGET")
+SAFE_MODE=$(sql_escape "$MODE")
+sqlite3 db/assets.sqlite "INSERT INTO scans (id, target, mode, started_at, status) VALUES ('$SCAN_ID', '$SAFE_TARGET', '$SAFE_MODE', datetime('now'), 'running');"
 ```
 
 ---
 
 ## Sub-agent Execution
 
-Launch all three sub-agents **in parallel** using the Agent tool. Each sub-agent receives the target, mode, exclude list, and scan ID.
+### Execution Strategy
+
+**Phase 1 (parallel):** Launch Sub-agent 1 (DNS/Subdomain) and Sub-agent 2 (IP/ASN) in parallel. Sub-agent 3 passive steps (Censys) also run in parallel.
+
+**Phase 2 (sequential, active mode only):** After Sub-agent 1 completes and the subdomain list is available, run Sub-agent 3's active steps (httpx, nuclei). This is skipped entirely in passive mode.
 
 **CRITICAL**: In `passive` mode, sub-agents MUST NOT make any direct connections to target hosts. Only third-party APIs and public databases are allowed.
+
+### Temp File Naming
+
+All temporary files MUST use the SCAN_ID (not the target domain) to prevent path traversal and race conditions:
+
+```bash
+# Correct — use SCAN_ID
+/tmp/asm_${SCAN_ID}_crtsh.txt
+
+# WRONG — never use target in file paths
+# /tmp/asm_${TARGET}_crtsh.txt
+```
 
 ### Sub-agent 1: DNS / Subdomain
 
@@ -97,58 +200,64 @@ Exclude domains: {exclude_domains}
 
 Your task is to enumerate subdomains and collect DNS records.
 
+IMPORTANT: All shell variables must be double-quoted. Use SCAN_ID in temp file names.
+
 ## Steps
 
 1. **crt.sh query** (passive — always run):
    ```bash
-   curl -s "https://crt.sh/?q=%25.{target}&output=json" | \
-     jq -r '.[].name_value' | sort -u | \
-     grep -v -F -f <(echo "{exclude_domains_one_per_line}") \
-     > /tmp/asm_crtsh_{target}.txt
+   sleep 1
+   curl -s "https://crt.sh/?q=%25.${TARGET}&output=json" | \
+     jq -r '.[].name_value' | sort -u \
+     > "/tmp/asm_${SCAN_ID}_crtsh.txt"
+   sleep 1
    ```
-   Rate limit: wait 1 second before/after this call.
 
-2. **subfinder** (passive — always run, if installed):
+2. **Apply exclude filter** (only if exclude list is non-empty):
    ```bash
-   subfinder -d {target} -silent -o /tmp/asm_subfinder_{target}.txt
+   if [ -n "${EXCLUDE_DOMAINS_FILE}" ] && [ -s "${EXCLUDE_DOMAINS_FILE}" ]; then
+     grep -v -F -f "${EXCLUDE_DOMAINS_FILE}" "/tmp/asm_${SCAN_ID}_crtsh.txt" \
+       > "/tmp/asm_${SCAN_ID}_crtsh_filtered.txt"
+     mv "/tmp/asm_${SCAN_ID}_crtsh_filtered.txt" "/tmp/asm_${SCAN_ID}_crtsh.txt"
+   fi
    ```
 
-3. **Merge and deduplicate**:
+3. **subfinder** (passive — always run, if installed):
    ```bash
-   cat /tmp/asm_crtsh_{target}.txt /tmp/asm_subfinder_{target}.txt 2>/dev/null | \
-     sort -u > /tmp/asm_subdomains_{target}.txt
+   subfinder -d "${TARGET}" -silent -o "/tmp/asm_${SCAN_ID}_subfinder.txt"
    ```
 
-4. **dnsx resolution** (if installed):
+4. **Merge and deduplicate**:
    ```bash
-   dnsx -l /tmp/asm_subdomains_{target}.txt -a -cname -mx -silent -json \
-     > /tmp/asm_dns_{target}.json
+   cat "/tmp/asm_${SCAN_ID}_crtsh.txt" "/tmp/asm_${SCAN_ID}_subfinder.txt" 2>/dev/null | \
+     sort -u > "/tmp/asm_${SCAN_ID}_subdomains.txt"
    ```
 
-5. **Filter excluded domains** from all results.
+5. **dnsx resolution** (if installed):
+   ```bash
+   dnsx -l "/tmp/asm_${SCAN_ID}_subdomains.txt" -a -cname -mx -silent -json \
+     > "/tmp/asm_${SCAN_ID}_dns.json"
+   ```
 
 ## Output Format
 
-Return a JSON array of asset objects:
+Return a JSON object:
 ```json
-[
-  {
-    "target": "{target}",
-    "type": "subdomain",
-    "value": "api.example.com",
-    "metadata": "{\"a_records\": [\"1.2.3.4\"], \"cname\": \"lb.example.com\", \"source\": \"crt.sh, subfinder\"}"
-  },
-  {
-    "target": "{target}",
-    "type": "subdomain",
-    "value": "mail.example.com",
-    "metadata": "{\"mx_records\": [\"mx1.example.com\"], \"source\": \"dnsx\"}"
-  }
-]
+{
+  "assets": [
+    {
+      "target": "example.com",
+      "type": "subdomain",
+      "value": "api.example.com",
+      "metadata": "{\"a_records\": [\"1.2.3.4\"], \"cname\": \"lb.example.com\", \"source\": \"crt.sh, subfinder\"}"
+    }
+  ],
+  "warnings": ["subfinder not installed — skipped"],
+  "subdomain_file": "/tmp/asm_{scan_id}_subdomains.txt"
+}
 ```
 
-If a tool is not installed, skip that step and note it in a "warnings" field.
-Return the result as: {"assets": [...], "warnings": [...]}
+If a tool is not installed, skip that step and note it in warnings.
 ```
 
 ### Sub-agent 2: IP / ASN
@@ -167,27 +276,63 @@ Exclude IPs: {exclude_ips}
 
 Your task is to identify IP ranges, ASN ownership, and exposed hosts.
 
+IMPORTANT: All shell variables must be double-quoted. Validate resolved IPs
+before using them in API calls.
+
+## IP Validation
+
+Before using any resolved IP, check it is not a private/reserved address:
+
+```bash
+validate_ip() {
+  local ip="$1"
+  # Reject private, loopback, link-local, CGNAT, and reserved ranges
+  if [[ "$ip" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|127\.|169\.254\.|0\.|255\.|100\.(6[4-9]|[7-9][0-9]|1[0-2][0-7])\.|198\.1[89]\.|198\.51\.100\.|203\.0\.113\.) ]] \
+     || [[ "$ip" =~ : ]]; then  # Reject any IPv6 address
+    echo "WARNING: Skipping private/reserved IP: $ip" >&2
+    return 1
+  fi
+  return 0
+}
+```
+
 ## Steps
 
 1. **whois lookup** (passive — always run):
    ```bash
-   whois {target}
+   whois "${TARGET}"
    ```
    Parse: registrant org, creation date, name servers.
 
 2. **BGP/ASN info** (passive — always run):
    ```bash
    # Get IP first
-   IP=$(dig +short {target} | head -1)
-   curl -s "https://api.bgpview.io/ip/$IP" | jq .
-   curl -s "https://api.bgpview.io/asn/{asn}/prefixes" | jq .
+   IP=$(dig +short "${TARGET}" | head -1)
+
+   # Validate IP is not private/reserved
+   if validate_ip "$IP"; then
+     sleep 1
+     ASN_INFO=$(curl -s "https://api.bgpview.io/ip/$IP")
+     ASN=$(echo "$ASN_INFO" | jq -r '.data.prefixes[0].asn.asn // empty')
+
+     if [ -n "$ASN" ]; then
+       sleep 1
+       curl -s "https://api.bgpview.io/asn/$ASN/prefixes" | jq .
+     fi
+   fi
    ```
    Rate limit: 1 second between API calls.
 
 3. **Shodan search** (passive — if SHODAN_API_KEY is set):
    ```bash
-   curl -s "https://api.shodan.io/dns/domain/{target}?key=$SHODAN_API_KEY"
-   curl -s "https://api.shodan.io/shodan/host/search?key=$SHODAN_API_KEY&query=hostname:{target}"
+   # Note: Shodan requires API key in query parameter (no header auth available)
+   # Avoid set -x around these calls to prevent key leakage in logs
+   ( set +x
+     sleep 1
+     curl -s "https://api.shodan.io/dns/domain/${TARGET}?key=${SHODAN_API_KEY}"
+     sleep 1
+     curl -s "https://api.shodan.io/shodan/host/search?key=${SHODAN_API_KEY}&query=hostname:${TARGET}"
+   )
    ```
    Rate limit: 1 second between API calls.
 
@@ -200,7 +345,7 @@ Return a JSON object:
 {
   "assets": [
     {
-      "target": "{target}",
+      "target": "example.com",
       "type": "ip",
       "value": "203.0.113.1",
       "metadata": "{\"asn\": \"AS12345\", \"org\": \"Example Inc.\", \"prefix\": \"203.0.113.0/24\"}"
@@ -225,12 +370,16 @@ You are the Exposure/Port analysis agent for an ASM scan.
 Target: {target}
 Mode: {mode}
 Scan ID: {scan_id}
-Subdomains: {subdomains_from_agent1_if_available}
+Subdomain file: {subdomain_file_from_agent1} (only available in active mode, after Agent 1 completes)
 Exclude IPs: {exclude_ips}
 
 CRITICAL RULE: If mode is "passive", you MUST NOT run httpx, nuclei,
 or any tool that makes direct connections to target hosts.
 Only third-party API queries (Censys) are allowed in passive mode.
+
+VERIFICATION: Before executing any command, check:
+- Is this command connecting directly to the target? If yes AND mode is passive → SKIP.
+- httpx, nuclei, nmap, curl-to-target are ALL forbidden in passive mode.
 
 ## Steps
 
@@ -238,26 +387,27 @@ Only third-party API queries (Censys) are allowed in passive mode.
 
 1. **Censys search** (if CENSYS_API_ID and CENSYS_API_SECRET are set):
    ```bash
-   curl -s -u "$CENSYS_API_ID:$CENSYS_API_SECRET" \
-     "https://search.censys.io/api/v2/hosts/search?q={target}&per_page=100"
+   sleep 1
+   curl -s -u "${CENSYS_API_ID}:${CENSYS_API_SECRET}" \
+     "https://search.censys.io/api/v2/hosts/search?q=${TARGET}&per_page=100"
    ```
    Parse: open ports, services, TLS certificates, certificate expiry.
    Rate limit: 1 second between API calls.
 
 ### Active mode only (SKIP entirely if mode is passive):
 
-2. **httpx probe** (if installed):
+2. **httpx probe** (if installed, requires subdomain file from Agent 1):
    ```bash
-   httpx -l /tmp/asm_subdomains_{target}.txt \
+   httpx -l "/tmp/asm_${SCAN_ID}_subdomains.txt" \
      -title -status-code -tech-detect -tls-probe -json \
-     -o /tmp/asm_httpx_{target}.json
+     -o "/tmp/asm_${SCAN_ID}_httpx.json"
    ```
 
-3. **nuclei scan** (if installed):
+3. **nuclei scan** (if installed, requires subdomain file from Agent 1):
    ```bash
-   nuclei -l /tmp/asm_subdomains_{target}.txt \
+   nuclei -l "/tmp/asm_${SCAN_ID}_subdomains.txt" \
      -severity low,medium,high,critical -json \
-     -o /tmp/asm_nuclei_{target}.json
+     -o "/tmp/asm_${SCAN_ID}_nuclei.json"
    ```
 
 ## Output Format
@@ -266,13 +416,13 @@ Only third-party API queries (Censys) are allowed in passive mode.
 {
   "assets": [
     {
-      "target": "{target}",
+      "target": "example.com",
       "type": "service",
       "value": "https://api.example.com",
       "metadata": "{\"port\": 443, \"status_code\": 200, \"title\": \"API Docs\", \"tech\": [\"nginx\"]}"
     },
     {
-      "target": "{target}",
+      "target": "example.com",
       "type": "cert",
       "value": "api.example.com",
       "metadata": "{\"issuer\": \"Let's Encrypt\", \"expires\": \"2025-06-01\", \"san\": [\"api.example.com\"]}"
@@ -287,19 +437,23 @@ Only third-party API queries (Censys) are allowed in passive mode.
 
 ## Result Aggregation
 
-After all three sub-agents complete, the orchestrator:
+After all sub-agents complete, the orchestrator:
 
 ### 1. Merge all assets
 
-Combine the `assets` arrays from all three sub-agents. Deduplicate by `(type, value)` — keep the entry with richer metadata.
+Combine the `assets` arrays from all three sub-agents. Deduplicate by `(type, value)`:
+- If duplicate entries exist, keep the one with more JSON keys in `metadata`
+- If key counts are equal, merge the `source` fields from both entries
 
 ### 2. Diff detection
 
-For each asset, query previous scan results:
+For each asset, query previous scan results (with SQL escaping):
 
 ```bash
+SAFE_VALUE=$(sql_escape "$VALUE")
+SAFE_TYPE=$(sql_escape "$TYPE")
 sqlite3 db/assets.sqlite \
-  "SELECT id, value, metadata FROM assets WHERE target='$TARGET' AND type='$TYPE' AND value='$VALUE' AND scan_id != '$SCAN_ID' ORDER BY last_seen DESC LIMIT 1;"
+  "SELECT id, value, metadata FROM assets WHERE target='$(sql_escape "$TARGET")' AND type='$SAFE_TYPE' AND value='$SAFE_VALUE' AND scan_id != '$SCAN_ID' ORDER BY last_seen DESC LIMIT 1;"
 ```
 
 Assign `change_type`:
@@ -312,18 +466,30 @@ For detecting **gone** assets:
 
 ```bash
 sqlite3 db/assets.sqlite \
-  "SELECT id, type, value FROM assets WHERE target='$TARGET' AND status='active' AND scan_id=(SELECT id FROM scans WHERE target='$TARGET' AND status='done' ORDER BY finished_at DESC LIMIT 1);"
+  "SELECT id, type, value FROM assets WHERE target='$(sql_escape "$TARGET")' AND status='active' AND scan_id=(SELECT id FROM scans WHERE target='$(sql_escape "$TARGET")' AND status='done' ORDER BY finished_at DESC LIMIT 1);"
 ```
 
 Compare with current results. Assets in previous scan but not in current scan get `change_type = 'gone'` and `status = 'gone'`.
 
 ### 3. Insert into Asset DB
 
-```bash
-sqlite3 db/assets.sqlite "INSERT INTO assets (target, type, value, metadata, status, change_type, first_seen, last_seen, scan_id) VALUES (...);"
-```
+Use SQL escaping for all values. Preserve `first_seen` from the earliest existing record:
 
-For `change_type = 'unchanged'` or `'changed'`, preserve the original `first_seen` from the earliest record.
+```bash
+SAFE_VALUE=$(sql_escape "$VALUE")
+SAFE_TYPE=$(sql_escape "$TYPE")
+SAFE_TARGET=$(sql_escape "$TARGET")
+SAFE_META=$(sql_escape "$METADATA")
+
+sqlite3 db/assets.sqlite "INSERT INTO assets (target, type, value, metadata, status, change_type, first_seen, last_seen, scan_id)
+SELECT '$SAFE_TARGET', '$SAFE_TYPE', '$SAFE_VALUE', '$SAFE_META', 'active', '$CHANGE_TYPE',
+  COALESCE(
+    (SELECT first_seen FROM assets WHERE target='$SAFE_TARGET' AND type='$SAFE_TYPE' AND value='$SAFE_VALUE' ORDER BY first_seen ASC LIMIT 1),
+    datetime('now')
+  ),
+  datetime('now'),
+  '$SCAN_ID';"
+```
 
 ### 4. Update scan status
 
@@ -339,7 +505,14 @@ sqlite3 db/assets.sqlite "UPDATE scans SET finished_at=datetime('now'), status='
 
 ```bash
 DATE=$(date +%Y%m%d)
-REPORT_DIR="reports/${DATE}_${TARGET}"
+# For --scope mode, use the scope filename instead of target
+if [ -n "${SCOPE_FILE:-}" ]; then
+  SCOPE_BASENAME=$(basename "${SCOPE_FILE}" .yaml)
+  SCOPE_BASENAME=$(basename "${SCOPE_BASENAME}" .yml)
+  REPORT_DIR="reports/${DATE}_scope_${SCOPE_BASENAME}"
+else
+  REPORT_DIR="reports/${DATE}_${TARGET}"
+fi
 mkdir -p "$REPORT_DIR"
 ```
 
@@ -402,32 +575,39 @@ sqlite3 db/assets.sqlite \
 Only if `SLACK_WEBHOOK_URL` is set:
 
 ```bash
-curl -s -X POST "$SLACK_WEBHOOK_URL" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "blocks": [
-      {
-        "type": "header",
-        "text": {"type": "plain_text", "text": "ASM Scan Complete: {target}"}
-      },
-      {
-        "type": "section",
-        "fields": [
-          {"type": "mrkdwn", "text": "*Mode:* {mode}"},
-          {"type": "mrkdwn", "text": "*Scan ID:* `{scan_id}`"},
-          {"type": "mrkdwn", "text": "*Subdomains:* {n_subdomains}"},
-          {"type": "mrkdwn", "text": "*Public IPs:* {n_ips}"},
-          {"type": "mrkdwn", "text": "*Services:* {n_services}"},
-          {"type": "mrkdwn", "text": "*New:* {n_new}"},
-          {"type": "mrkdwn", "text": "*Gone:* {n_gone}"}
-        ]
-      },
-      {
-        "type": "section",
-        "text": {"type": "mrkdwn", "text": "Report: `{report_dir}/report.md`"}
-      }
-    ]
-  }'
+SLACK_PAYLOAD=$(cat <<EOF
+{
+  "blocks": [
+    {
+      "type": "header",
+      "text": {"type": "plain_text", "text": "ASM Scan Complete: ${TARGET}"}
+    },
+    {
+      "type": "section",
+      "fields": [
+        {"type": "mrkdwn", "text": "*Mode:* ${MODE}"},
+        {"type": "mrkdwn", "text": "*Scan ID:* \`${SCAN_ID}\`"},
+        {"type": "mrkdwn", "text": "*Subdomains:* ${N_SUBDOMAINS}"},
+        {"type": "mrkdwn", "text": "*Public IPs:* ${N_IPS}"},
+        {"type": "mrkdwn", "text": "*Services:* ${N_SERVICES}"},
+        {"type": "mrkdwn", "text": "*New:* ${N_NEW}"},
+        {"type": "mrkdwn", "text": "*Gone:* ${N_GONE}"}
+      ]
+    },
+    {
+      "type": "section",
+      "text": {"type": "mrkdwn", "text": "Report: \`${REPORT_DIR}/report.md\`"}
+    }
+  ]
+}
+EOF
+)
+
+( set +x
+  curl -s -X POST "$SLACK_WEBHOOK_URL" \
+    -H "Content-Type: application/json" \
+    -d "$SLACK_PAYLOAD"
+)
 ```
 
 ---
